@@ -1,15 +1,38 @@
-import asyncio
-import json
+"""
+NFT Floor Forecaster — FastAPI Backend
+Endpoints:
+  GET  /                     → API info
+  POST /api/forecast         → Run forecast for a collection
+  GET  /api/collections      → List known collections
+  GET  /api/health           → Health check
+  GET  /api/chart/{address}  → Historical chart data
+"""
 import os
-from datetime import datetime, timezone
-from fastapi import FastAPI, HTTPException, Request
+import time
+import logging
+from typing import Optional
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from typing import Optional
+import numpy as np
 
-app = FastAPI(title="OG DeFi Risk Dashboard")
+from data.pipeline import (
+    get_timeseries_window, fetch_collection_meta, get_collection_address,
+    generate_visual_embedding, KNOWN_COLLECTIONS, engineer_features,
+    generate_synthetic_data, fetch_floor_history,
+)
+from model.nft_forecaster import NFTFloorForecaster
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+app = FastAPI(
+    title="NFT Floor Forecaster",
+    description="Multimodal NFT floor price prediction API",
+    version="1.0.0",
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -18,191 +41,161 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Pydantic models ──────────────────────────────────────────────────────────
+# Load model once at startup
+_model: Optional[NFTFloorForecaster] = None
 
-class ApproveRequest(BaseModel):
-    private_key: str
+def get_model() -> NFTFloorForecaster:
+    global _model
+    if _model is None:
+        _model = NFTFloorForecaster()
+        weights_path = os.getenv("MODEL_WEIGHTS_PATH", "model/weights.pt")
+        if os.path.exists(weights_path):
+            import torch
+            _model.load_state_dict(torch.load(weights_path, map_location="cpu"))
+            logger.info(f"Loaded weights from {weights_path}")
+        else:
+            logger.info("No weights found — using random init (demo mode)")
+        _model.eval()
+    return _model
 
-class RiskRequest(BaseModel):
-    private_key: str
-    wallet_address: str
-    collateral_asset: str
-    collateral_amount: float
-    borrow_asset: str
-    borrow_amount: float
-    collateral_price_usd: float
 
-class VolatilityRequest(BaseModel):
-    private_key: str
-    asset: str
-    price_history: list[float]
+class ForecastRequest(BaseModel):
+    collection: str          # slug or 0x address
+    horizon: int = 7         # 7 or 30 days
+    include_chart: bool = True
 
-class AgentActionRequest(BaseModel):
-    private_key: str
-    action: str
-    position_id: str
-    amount: Optional[float] = None
 
-# ── SDK helper ───────────────────────────────────────────────────────────────
+class ForecastResponse(BaseModel):
+    collection_address: str
+    collection_name: str
+    collection_image: str
+    direction: str
+    confidence: float
+    prob_up: float
+    predicted_pct_change: float
+    horizon_days: int
+    current_floor_eth: float
+    predicted_floor_eth: float
+    chart_data: Optional[list] = None
+    data_source: str
+    generated_at: float
 
-def get_llm(private_key: str):
-    try:
-        import opengradient as og
-        llm = og.LLM(private_key=private_key)
-        return llm, og
-    except ImportError:
-        raise HTTPException(500, "opengradient not installed")
-    except Exception as e:
-        raise HTTPException(400, f"SDK init error: {e}")
-
-# ── Health ───────────────────────────────────────────────────────────────────
 
 @app.get("/api/health")
-def health():
-    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
+async def health():
+    return {"status": "ok", "model_loaded": _model is not None}
 
-# ── OPG approval ─────────────────────────────────────────────────────────────
 
-@app.post("/api/approve")
-async def approve(req: ApproveRequest):
-    llm, og = get_llm(req.private_key)
-    try:
-        approval = llm.ensure_opg_approval(opg_amount=10.0)
-        return {
-            "success": True,
-            "allowance_before": str(approval.allowance_before),
-            "allowance_after": str(approval.allowance_after),
-            "tx_hash": approval.tx_hash,
-        }
-    except Exception as e:
-        raise HTTPException(400, str(e))
-
-# ── Risk assessment ──────────────────────────────────────────────────────────
-
-@app.post("/api/risk/assess")
-async def assess_risk(req: RiskRequest):
-    llm, og = get_llm(req.private_key)
-    col_val = req.collateral_amount * req.collateral_price_usd
-    ltv = (req.borrow_amount / col_val * 100) if col_val > 0 else 0
-    hf = (col_val / req.borrow_amount) if req.borrow_amount > 0 else 999
-
-    prompt = f"""You are a DeFi risk engine. Analyze this position and respond ONLY with valid JSON (no markdown fences).
-
-Collateral: {req.collateral_amount} {req.collateral_asset} (${col_val:,.2f} at ${req.collateral_price_usd})
-Borrowed: {req.borrow_amount} {req.borrow_asset}
-LTV: {ltv:.1f}%  Health Factor: {hf:.3f}  Wallet: {req.wallet_address}
-
-Respond with ONLY this JSON:
-{{"risk_score":0,"liquidation_probability_24h":0.0,"liquidation_probability_7d":0.0,"health_factor_assessment":"SAFE","recommended_collateral_ratio":1.5,"max_safe_borrow":0.0,"action":"HOLD","reasoning":"text","price_drop_to_liquidation_pct":0.0}}"""
-
-    try:
-        result = await llm.completion(
-            model=og.TEE_LLM.GPT_4O,
-            prompt=prompt,
-            max_tokens=400,
-            temperature=0.0,
-        )
-        raw = result.completion_output.strip().strip("```json").strip("```").strip()
-        assessment = json.loads(raw)
-        return {
-            "success": True,
-            "assessment": assessment,
-            "position": {"collateral_value_usd": round(col_val, 2), "ltv_pct": round(ltv, 2), "health_factor": round(hf, 4)},
-            "proof": {
-                "payment_hash": result.payment_hash,
-                "inference_mode": "TEE",
-                "model": "gpt-4o",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "network": "OpenGradient / Base Sepolia",
-            },
-        }
-    except json.JSONDecodeError:
-        raise HTTPException(500, f"LLM returned non-JSON output")
-    except Exception as e:
-        raise HTTPException(500, str(e))
-
-# ── Volatility forecast ──────────────────────────────────────────────────────
-
-@app.post("/api/volatility/forecast")
-async def forecast(req: VolatilityRequest):
-    llm, og = get_llm(req.private_key)
-    prices = ", ".join(f"{p:.2f}" for p in req.price_history[-24:])
-    prompt = f"""You are a crypto volatility model. Analyze {req.asset} hourly prices and respond ONLY with valid JSON (no markdown).
-Prices (oldest→newest): [{prices}]
-Respond with ONLY: {{"predicted_volatility_1h":0.0,"predicted_volatility_24h":0.0,"trend":"SIDEWAYS","volatility_regime":"MEDIUM","expected_range_low":0.0,"expected_range_high":0.0,"confidence":0.0,"signal":"HOLD","rationale":"text"}}"""
-
-    try:
-        result = await llm.completion(model=og.TEE_LLM.GPT_4O, prompt=prompt, max_tokens=300, temperature=0.0)
-        raw = result.completion_output.strip().strip("```json").strip("```").strip()
-        forecast_data = json.loads(raw)
-        return {
-            "success": True,
-            "asset": req.asset,
-            "forecast": forecast_data,
-            "proof": {"payment_hash": result.payment_hash, "inference_mode": "TEE", "timestamp": datetime.now(timezone.utc).isoformat()},
-        }
-    except json.JSONDecodeError:
-        raise HTTPException(500, "LLM returned non-JSON output")
-    except Exception as e:
-        raise HTTPException(500, str(e))
-
-# ── Agent action ─────────────────────────────────────────────────────────────
-
-@app.post("/api/agent/act")
-async def agent_act(req: AgentActionRequest):
-    llm, og = get_llm(req.private_key)
-    prompts = {
-        "rebalance": f"DeFi agent: Position {req.position_id} needs rebalancing. Determine optimal strategy.",
-        "add_collateral": f"DeFi agent: Position {req.position_id} health factor is low. Determine collateral to add (hint: {req.amount}).",
-        "reduce_position": f"DeFi agent: Position {req.position_id} is over-leveraged. Determine debt reduction.",
-    }
-    prompt = f"""{prompts.get(req.action, 'Analyze this DeFi position.')}
-Respond ONLY with JSON (no markdown): {{"action_taken":"text","amount_adjusted":0.0,"expected_health_factor_after":0.0,"gas_estimate_gwei":0,"priority":"MEDIUM","steps":["step1","step2","step3"],"estimated_savings_usd":0.0,"rationale":"text"}}"""
-
-    try:
-        result = await llm.completion(model=og.TEE_LLM.GPT_4O, prompt=prompt, max_tokens=400, temperature=0.1)
-        raw = result.completion_output.strip().strip("```json").strip("```").strip()
-        plan = json.loads(raw)
-        return {
-            "success": True,
-            "position_id": req.position_id,
-            "action": req.action,
-            "plan": plan,
-            "proof": {"payment_hash": result.payment_hash, "inference_mode": "TEE", "timestamp": datetime.now(timezone.utc).isoformat(), "verified": True},
-        }
-    except json.JSONDecodeError:
-        raise HTTPException(500, "LLM returned non-JSON output")
-    except Exception as e:
-        raise HTTPException(500, str(e))
-
-# ── Mock portfolio ────────────────────────────────────────────────────────────
-
-@app.get("/api/portfolio/mock")
-def mock_portfolio():
+@app.get("/api/collections")
+async def list_collections():
     return {
-        "total_collateral_usd": 125400.00,
-        "total_borrowed_usd": 62100.00,
-        "net_apy": 4.72,
-        "positions": [
-            {"id": "pos-001", "protocol": "Aave v3", "collateral_asset": "ETH", "collateral_amount": 32.5, "collateral_price": 2847.20, "borrow_asset": "USDC", "borrow_amount": 45000, "health_factor": 2.051, "ltv_pct": 48.7, "status": "SAFE"},
-            {"id": "pos-002", "protocol": "Compound v3", "collateral_asset": "wBTC", "collateral_amount": 0.85, "collateral_price": 68420.00, "borrow_asset": "DAI", "borrow_amount": 17100, "health_factor": 1.402, "ltv_pct": 66.1, "status": "WARNING"},
-            {"id": "pos-003", "protocol": "MorphoBlue", "collateral_asset": "stETH", "collateral_amount": 8.2, "collateral_price": 2810.00, "borrow_asset": "USDT", "borrow_amount": 0, "health_factor": 999, "ltv_pct": 0, "status": "SAFE"},
-        ],
-        "price_history": {
-            "ETH": [2680,2710,2695,2720,2755,2730,2760,2790,2810,2798,2820,2847,2835,2860,2845,2830,2855,2870,2848,2860,2875,2868,2847,2847],
-            "wBTC": [67200,67450,67800,68100,67950,68200,68350,68420,68510,68380,68200,68300,68420,68500,68350,68420,68510,68420,68350,68420,68490,68420,68410,68420],
-        },
+        "collections": [
+            {"slug": slug, "address": addr}
+            for slug, addr in KNOWN_COLLECTIONS.items()
+        ]
     }
 
-# ── Serve React/static frontend ──────────────────────────────────────────────
-# Mount static assets (JS, CSS, etc.)
-if os.path.exists("static"):
-    app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# Catch-all: serve index.html for all non-API routes (SPA routing)
-@app.get("/{full_path:path}")
-async def serve_spa(full_path: str):
-    index = "static/index.html"
-    if os.path.exists(index):
-        return FileResponse(index)
-    return JSONResponse({"detail": "Frontend not found"}, status_code=404)
+@app.post("/api/forecast", response_model=ForecastResponse)
+async def forecast(req: ForecastRequest):
+    t0 = time.time()
+
+    if req.horizon not in (7, 14, 30):
+        raise HTTPException(400, "horizon must be 7, 14, or 30")
+
+    # Resolve collection
+    address = get_collection_address(req.collection)
+
+    # Fetch time-series
+    try:
+        ts_window, raw_df = get_timeseries_window(address, lookback=90)
+    except Exception as e:
+        logger.error(f"Pipeline error: {e}")
+        raise HTTPException(500, f"Data pipeline error: {str(e)}")
+
+    # Visual embedding
+    vis_emb = generate_visual_embedding(address)
+
+    # Run model
+    model = get_model()
+    result = model.predict(ts_window, vis_emb)
+
+    # Scale up confidence by horizon (longer = less certain)
+    horizon_penalty = {7: 1.0, 14: 0.9, 30: 0.78}
+    result["confidence"] = round(result["confidence"] * horizon_penalty[req.horizon], 4)
+    result["predicted_pct_change"] = round(
+        result["predicted_pct_change"] * (req.horizon / 7) ** 0.6, 2
+    )
+
+    # Fetch metadata
+    meta = fetch_collection_meta(address)
+    current_floor = float(raw_df["floor_price_eth"].iloc[-1])
+    if current_floor == 0:
+        current_floor = meta.get("floor_ask", 1.0) or 1.0
+
+    predicted_floor = current_floor * (1 + result["predicted_pct_change"] / 100)
+
+    # Build chart data
+    chart_data = None
+    if req.include_chart:
+        chart_df = raw_df.tail(90)
+        chart_data = [
+            {
+                "date": str(idx.date()),
+                "floor": round(float(row["floor_price_eth"]), 4),
+                "volume": round(float(row["volume_eth"]), 2),
+                "sales": int(row["sales_count"]),
+            }
+            for idx, row in chart_df.iterrows()
+        ]
+
+    # Determine data source
+    data_source = "alchemy_api" if os.getenv("RESERVOIR_API_KEY", "") else "synthetic_demo"
+
+    logger.info(f"Forecast for {address} in {time.time()-t0:.2f}s — {result['direction']} {result['predicted_pct_change']}%")
+
+    return ForecastResponse(
+        collection_address=address,
+        collection_name=meta.get("name", req.collection),
+        collection_image=meta.get("image", ""),
+        direction=result["direction"],
+        confidence=result["confidence"],
+        prob_up=result["prob_up"],
+        predicted_pct_change=result["predicted_pct_change"],
+        horizon_days=req.horizon,
+        current_floor_eth=round(current_floor, 4),
+        predicted_floor_eth=round(predicted_floor, 4),
+        chart_data=chart_data,
+        data_source=data_source,
+        generated_at=time.time(),
+    )
+
+
+@app.get("/api/chart/{address}")
+async def chart_data(address: str, days: int = 90):
+    resolved = get_collection_address(address)
+    _, raw_df = get_timeseries_window(resolved, lookback=days)
+    return {
+        "address": resolved,
+        "data": [
+            {
+                "date": str(idx.date()),
+                "floor": round(float(row["floor_price_eth"]), 4),
+                "volume": round(float(row["volume_eth"]), 2),
+            }
+            for idx, row in raw_df.tail(days).iterrows()
+        ]
+    }
+
+
+# Serve React frontend from /frontend/dist
+FRONTEND_DIR = "/app/frontend/dist"
+if os.path.exists(FRONTEND_DIR):
+    app.mount("/assets", StaticFiles(directory=f"{FRONTEND_DIR}/assets"), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        file_path = f"{FRONTEND_DIR}/{full_path}"
+        if os.path.exists(file_path) and os.path.isfile(file_path):
+            return FileResponse(file_path)
+        return FileResponse(f"{FRONTEND_DIR}/index.html")
